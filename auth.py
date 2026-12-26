@@ -9,11 +9,15 @@ from datetime import UTC, datetime, timedelta
 import httpx
 
 from client import BASE, raise_for_resy
-from errors import LoginFailed
+from errors import LoginFailed, RateLimited, TokenExpired
 
 # UNVERIFIED against a DevTools capture (shape taken from the web app's login flow):
-URL_LOGIN = f"{BASE}/3/auth/password"   # POST, form-encoded: email, password -> {token, ...}
-URL_USER = f"{BASE}/2/user"             # GET, authed -> profile + payment_methods
+URL_LOGIN = (
+    f"{BASE}/3/auth/password"  # POST, form-encoded: email, password -> {token, ...}
+)
+URL_USER = f"{BASE}/2/user"  # GET, authed -> profile + payment_methods
+
+ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -38,6 +42,7 @@ def base_headers(api_key: str, auth_token: str | None = None) -> dict:
 
 # ── local token inspection (no network) ──────────────────────────────────────
 
+
 def jwt_expiry(token: str | None) -> datetime | None:
     """Read the `exp` claim of a JWT without verifying it. None if unparseable."""
     if not token or token.count(".") != 2:
@@ -56,14 +61,36 @@ def token_valid_until(token: str | None, moment: datetime) -> bool:
     return exp is not None and exp > moment
 
 
+def in_ci() -> bool:
+    return os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def write_env(updates: dict[str, str], path: str | None = None) -> None:
+    """Set KEY=value lines in .env in place, keeping comments and other keys."""
+    path = path or ENV_PATH
+    lines: list[str] = []
+    if os.path.exists(path):
+        with open(path) as f:
+            lines = f.read().splitlines()
+    pending = dict(updates)
+    for i, line in enumerate(lines):
+        key = line.split("=", 1)[0].strip()
+        if not line.lstrip().startswith("#") and key in pending:
+            lines[i] = f"{key}={pending.pop(key)}"
+    lines += [f"{k}={v}" for k, v in pending.items()]
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 def mask_in_ci(secret: str) -> None:
     """GitHub Actions only masks values stored as secrets. A token minted at runtime
     isn't one, so register it explicitly before anything could print it."""
-    if secret and os.environ.get("GITHUB_ACTIONS") == "true":
+    if secret and in_ci():
         print(f"::add-mask::{secret}")
 
 
 # ── account / login (network) ────────────────────────────────────────────────
+
 
 @dataclass
 class Account:
@@ -72,6 +99,17 @@ class Account:
     last_name: str = ""
     payment_methods: list[dict] = field(default_factory=list)
     default_payment_method_id: int | None = None
+    verified: bool = True  # False: token used without a successful live check
+
+    def card_ids(self) -> set[int]:
+        return {int(m["id"]) for m in self.payment_methods if m.get("id")}
+
+    def cards_summary(self) -> str:
+        """Last-4s only — safe for public CI logs."""
+        return (
+            ", ".join(f"…{m.get('display', '?')}" for m in self.payment_methods)
+            or "none"
+        )
 
     @property
     def expires(self) -> datetime | None:
@@ -82,7 +120,9 @@ def _parse_account(payload: dict, token: str | None) -> Account:
     methods = payload.get("payment_methods") or []
     default = next((m.get("id") for m in methods if m.get("is_default")), None)
     if default is None:
-        default = payload.get("payment_method_id") or (methods[0].get("id") if methods else None)
+        default = payload.get("payment_method_id") or (
+            methods[0].get("id") if methods else None
+        )
     return Account(
         token=token,
         first_name=payload.get("first_name") or "",
@@ -92,7 +132,9 @@ def _parse_account(payload: dict, token: str | None) -> Account:
     )
 
 
-async def login(client: httpx.AsyncClient, api_key: str, email: str, password: str) -> Account:
+async def login(
+    client: httpx.AsyncClient, api_key: str, email: str, password: str
+) -> Account:
     resp = await client.post(
         URL_LOGIN,
         headers=base_headers(api_key),
@@ -111,8 +153,10 @@ async def login(client: httpx.AsyncClient, api_key: str, email: str, password: s
 
 
 async def fetch_account(client: httpx.AsyncClient, api_key: str, token: str) -> Account:
-    """Live auth check: raises TokenExpired on 401/403."""
+    """Live auth check: raises TokenExpired if Resy rejects the token."""
     resp = await client.get(URL_USER, headers=base_headers(api_key, token))
+    if resp.status_code == 419:  # Resy's own auth-failure code
+        raise TokenExpired(f"419 from {resp.url}: {resp.text[:200]}")
     raise_for_resy(resp)
     resp.raise_for_status()
     return _parse_account(resp.json(), token)
@@ -124,21 +168,38 @@ async def ensure_token(
     email: str | None,
     password: str | None,
     needed_until: datetime,
-) -> Account | None:
-    """Return a freshly logged-in Account if the current token won't last until
-    `needed_until` and credentials are available; None if the current token is fine.
+) -> tuple[Account, bool]:
+    """Get a working token before the run. Returns (account, refreshed).
+
+    A cached token that lasts until `needed_until` is checked with one throwaway
+    /2/user call; if Resy rejects it, or it's missing/expiring, log in instead.
     Raises LoginFailed if a login is needed but impossible or rejected."""
-    if token_valid_until(token, needed_until):
-        return None
-    if not (email and password):
-        exp = jwt_expiry(token)
-        why = "missing/unparseable" if exp is None else f"expires {exp:%Y-%m-%d %H:%M} UTC"
-        raise LoginFailed(
-            f"RESY_AUTH_TOKEN {why}, before it's needed ({needed_until:%Y-%m-%d %H:%M %Z}), "
-            "and RESY_EMAIL / RESY_PASSWORD aren't set to refresh it."
-        )
     async with httpx.AsyncClient(timeout=10) as client:
-        return await login(client, api_key, email, password)
+        if token_valid_until(token, needed_until):
+            try:
+                return await fetch_account(client, api_key, token), False
+            except TokenExpired:
+                print("[auth] cached token rejected by Resy — logging in")
+                reason = "was rejected by Resy"
+            except (RateLimited, httpx.HTTPError) as e:
+                # Unconfirmed, but valid by its own expiry: don't fail the run on a
+                # flaky probe. The pre-drop warm-up re-checks auth anyway.
+                print(
+                    f"[auth] couldn't verify cached token ({e!r}) — using it unverified"
+                )
+                return Account(token=token, verified=False), False
+        else:
+            exp = jwt_expiry(token)
+            reason = (
+                "is missing/unparseable"
+                if exp is None
+                else f"expires {exp:%Y-%m-%d %H:%M} UTC, before {needed_until:%Y-%m-%d %H:%M %Z}"
+            )
+        if not (email and password):
+            raise LoginFailed(
+                f"RESY_AUTH_TOKEN {reason}, and RESY_EMAIL / RESY_PASSWORD aren't set to log in."
+            )
+        return await login(client, api_key, email, password), True
 
 
 def needed_until_for_drop(drop: datetime, lag_s: float) -> datetime:

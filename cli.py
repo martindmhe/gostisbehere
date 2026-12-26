@@ -8,7 +8,9 @@ from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
 
-from auth import ensure_token, jwt_expiry, needed_until_for_drop
+import httpx
+
+from auth import ENV_PATH, ensure_token, in_ci, needed_until_for_drop, write_env
 from config import Config
 from errors import LoginFailed, RateLimited, TokenExpired
 from resy_booker import run
@@ -148,26 +150,41 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _ensure_auth(cfg: Config) -> None:
-    """Log in with RESY_EMAIL / RESY_PASSWORD if the configured token is missing or
-    would expire before the poll window closes. Runs well before the drop, on its own
-    short-lived connection, so it never costs drop-time latency."""
+    """Before the engine starts: verify the cached token with one throwaway call, or log
+    in with RESY_EMAIL / RESY_PASSWORD if it's missing, expiring before the poll window
+    closes, or rejected. Runs on its own short-lived connection, long before the drop.
+    Also checks the configured card belongs to this account."""
     if "PASTE" in cfg.api_key:
         raise SystemExit("Missing RESY_API_KEY.")
     token = None if "PASTE" in cfg.auth_token else cfg.auth_token
     needed = needed_until_for_drop(drop_datetime(cfg), cfg.poll_end_lag_s)
     try:
-        account = asyncio.run(ensure_token(
+        account, refreshed = asyncio.run(ensure_token(
             cfg.api_key, token,
             os.environ.get("RESY_EMAIL"), os.environ.get("RESY_PASSWORD"),
             needed,
         ))
-    except (LoginFailed, RateLimited) as e:
+    except (LoginFailed, RateLimited, httpx.HTTPError) as e:
         raise SystemExit(f"Auth: {e}")
-    if account is None:
-        print(f"[auth] token valid until {jwt_expiry(token):%Y-%m-%d %H:%M} UTC")
-        return
+
     cfg.auth_token = account.token
-    print(f"[auth] logged in fresh; token valid until {account.expires:%Y-%m-%d %H:%M} UTC")
+    until = f"valid until {account.expires:%Y-%m-%d %H:%M} UTC"
+    if refreshed:
+        print(f"[auth] logged in fresh; token {until}")
+        if not in_ci() and os.path.exists(ENV_PATH):
+            write_env({"RESY_AUTH_TOKEN": account.token})
+            print("[auth] cached the new token in .env")
+    else:
+        print(f"[auth] cached token {'OK' if account.verified else 'UNVERIFIED'}; {until}")
+
+    if not account.verified:
+        return
+    if cfg.payment_method_id and cfg.payment_method_id not in account.card_ids():
+        raise SystemExit(
+            f"Payment method {cfg.payment_method_id} isn't on this Resy account (its cards: "
+            f"{account.cards_summary()}). Fix RESY_PAYMENT_METHOD_ID / payment_method_id, "
+            "or unset it to use the account's default card."
+        )
     if not cfg.payment_method_id and account.default_payment_method_id:
         cfg.payment_method_id = account.default_payment_method_id
         print("[auth] using the account's default payment method")

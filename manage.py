@@ -16,10 +16,9 @@ from datetime import UTC, datetime
 import httpx
 from dotenv import load_dotenv
 
-from auth import Account, fetch_account, jwt_expiry, login
+from auth import ENV_PATH, Account, fetch_account, jwt_expiry, login, write_env
 from errors import LoginFailed, RateLimited, TokenExpired
 
-ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 load_dotenv(ENV_PATH)
 
 
@@ -46,23 +45,6 @@ def _print_account(acct: Account) -> None:
     for m in acct.payment_methods:
         star = "  <- default" if m.get("id") == acct.default_payment_method_id else ""
         print(f"  card      : id={m.get('id')} {m.get('type', '')} {m.get('display', '')}{star}")
-
-
-def write_env(updates: dict[str, str], path: str | None = None) -> None:
-    """Set KEY=value lines in .env in place, keeping comments and other keys."""
-    path = path or ENV_PATH
-    lines: list[str] = []
-    if os.path.exists(path):
-        with open(path) as f:
-            lines = f.read().splitlines()
-    pending = dict(updates)
-    for i, line in enumerate(lines):
-        key = line.split("=", 1)[0].strip()
-        if not line.lstrip().startswith("#") and key in pending:
-            lines[i] = f"{key}={pending.pop(key)}"
-    lines += [f"{k}={v}" for k, v in pending.items()]
-    with open(path, "w") as f:
-        f.write("\n".join(lines) + "\n")
 
 
 async def cmd_status(args: argparse.Namespace) -> int:
