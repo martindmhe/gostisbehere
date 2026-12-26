@@ -391,7 +391,6 @@ async def run(cfg: Config) -> None:
             start = direct_slot_start(cfg)
             print(f"[direct] constructed config token: {config_token}")
             print(f"[direct] POST {URL_DETAILS}")
-            print(f"[direct] headers: {json.dumps(cfg.headers, indent=2)}")
             print(
                 f"[direct] body: {json.dumps({'commit': cfg.commit, 'config_id': config_token, 'day': cfg.day, 'party_size': cfg.party_size}, indent=2)}"
             )
@@ -448,7 +447,7 @@ async def run(cfg: Config) -> None:
 
         # --- finalize ---
         result = await poll_book(client, cfg, book_token)
-        print("\Booking Successful")
+        print("\nBooking Successful")
         print(f"slot time     : {start}")
         print(f"reservation_id: {result.get('reservation_id')}")
         print(f"resy_token    : {result.get('resy_token')}")

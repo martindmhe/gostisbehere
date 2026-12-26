@@ -8,10 +8,11 @@ from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
 
+from auth import ensure_token, jwt_expiry, needed_until_for_drop
 from config import Config
-from errors import RateLimited, TokenExpired
+from errors import LoginFailed, RateLimited, TokenExpired
 from resy_booker import run
-from slots import build_config_token
+from slots import build_config_token, drop_datetime
 
 load_dotenv()
 
@@ -83,14 +84,6 @@ def _build_config(args: argparse.Namespace) -> Config:
     if args.requires_payment:  # store_true: a flag can only turn it on, not off the spec
         cfg.requires_payment = True
 
-    if cfg.requires_payment and not cfg.payment_method_id:
-        # Fail fast at config time — never discover a missing card mid-drop.
-        raise SystemExit(
-            "requires_payment is set but no payment method id found. Export "
-            "RESY_PAYMENT_METHOD_ID (or PAYMENT_METHOD_ID), or set payment_method_id "
-            "in the spec."
-        )
-
     cfg.dry_run = args.dry_run
     cfg.probe = args.probe
     cfg.now = args.now
@@ -120,7 +113,8 @@ def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Time-boxed Resy reservation grabber (personal use). The TOML spec "
                     "is the sole source of truth for reservation/timing params. Secrets "
-                    "come from env vars: RESY_API_KEY, RESY_AUTH_TOKEN, "
+                    "come from env vars: RESY_API_KEY, and either RESY_AUTH_TOKEN or "
+                    "RESY_EMAIL + RESY_PASSWORD (auto-login); optionally "
                     "RESY_PAYMENT_METHOD_ID.",
     )
     # Canonical input: a TOML reservation spec file. Flags below only control run mode.
@@ -153,12 +147,41 @@ def _parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _ensure_auth(cfg: Config) -> None:
+    """Log in with RESY_EMAIL / RESY_PASSWORD if the configured token is missing or
+    would expire before the poll window closes. Runs well before the drop, on its own
+    short-lived connection, so it never costs drop-time latency."""
+    if "PASTE" in cfg.api_key:
+        raise SystemExit("Missing RESY_API_KEY.")
+    token = None if "PASTE" in cfg.auth_token else cfg.auth_token
+    needed = needed_until_for_drop(drop_datetime(cfg), cfg.poll_end_lag_s)
+    try:
+        account = asyncio.run(ensure_token(
+            cfg.api_key, token,
+            os.environ.get("RESY_EMAIL"), os.environ.get("RESY_PASSWORD"),
+            needed,
+        ))
+    except (LoginFailed, RateLimited) as e:
+        raise SystemExit(f"Auth: {e}")
+    if account is None:
+        print(f"[auth] token valid until {jwt_expiry(token):%Y-%m-%d %H:%M} UTC")
+        return
+    cfg.auth_token = account.token
+    print(f"[auth] logged in fresh; token valid until {account.expires:%Y-%m-%d %H:%M} UTC")
+    if not cfg.payment_method_id and account.default_payment_method_id:
+        cfg.payment_method_id = account.default_payment_method_id
+        print("[auth] using the account's default payment method")
+
+
 def main() -> None:
     cfg = _build_config(_parse_args())
-    # Fail fast on obvious misconfiguration before the clock matters.
-    if "PASTE" in cfg.api_key or "PASTE" in cfg.auth_token:
+    _ensure_auth(cfg)
+    if cfg.requires_payment and not cfg.payment_method_id:
+        # Fail fast before the clock matters — never discover a missing card mid-drop.
         raise SystemExit(
-            "Missing credentials. Set RESY_API_KEY and RESY_AUTH_TOKEN env vars."
+            "requires_payment is set but no payment method id found. Set RESY_EMAIL / "
+            "RESY_PASSWORD (uses the account's default card), export "
+            "RESY_PAYMENT_METHOD_ID, or set payment_method_id in the spec."
         )
     mode = "DIRECT /details (config_id, no /find)" if cfg.config_token else f"times={cfg.preferred_times}"
     print(f"[config] venue={cfg.venue_id} day={cfg.day} party={cfg.party_size} "
@@ -168,7 +191,7 @@ def main() -> None:
     try:
         asyncio.run(run(cfg))
     except TokenExpired as e:
-        print(f"\nERROR: Auth rejected — re-grab X-Resy-Auth-Token from the browser. ({e})")
+        print(f"\nERROR: Auth rejected mid-run (check RESY_API_KEY / credentials). ({e})")
     except RateLimited as e:
         print(f"\nERROR: Rate-limited / Cloudflare challenge. Slow down and retry next drop. ({e})")
     except TimeoutError as e:
