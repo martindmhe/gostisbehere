@@ -32,7 +32,6 @@ from slots import (
     slot_token,
 )
 
-
 # ──────────────────────────────────────────────────────────────────────────────
 # 5. Orchestration: pre-warm → poll → handshake → book
 # ──────────────────────────────────────────────────────────────────────────────
@@ -51,12 +50,15 @@ async def prewarm(client: httpx.AsyncClient, cfg: Config) -> None:
         if cfg.config_token:
             # commit:0 = preview (no reserve-intent, no lock). Pre-drop this returns no
             # book_token, which is fine — we only need the connection warm + auth checked.
-            resp = await client.post(URL_DETAILS, json={
-                "commit": 0,
-                "config_id": cfg.config_token,
-                "day": cfg.day,
-                "party_size": cfg.party_size,
-            })
+            resp = await client.post(
+                URL_DETAILS,
+                json={
+                    "commit": 0,
+                    "config_id": cfg.config_token,
+                    "day": cfg.day,
+                    "party_size": cfg.party_size,
+                },
+            )
             raise_for_resy(resp)
             print("[prewarm] connection established, auth accepted (warmed /details).")
         else:
@@ -116,7 +118,9 @@ async def poll_for_slot(client: httpx.AsyncClient, cfg: Config) -> dict:
         if loop.time() >= backoff_until:
             tasks.append(asyncio.create_task(one_attempt()))
             tick += 1
-        gap = cfg.poll_interval_s + random.uniform(-cfg.poll_jitter_s, cfg.poll_jitter_s)
+        gap = cfg.poll_interval_s + random.uniform(
+            -cfg.poll_jitter_s, cfg.poll_jitter_s
+        )
         await asyncio.sleep(max(0.05, gap))
 
     # window closed or slot found — stop outstanding work
@@ -131,7 +135,9 @@ async def poll_for_slot(client: httpx.AsyncClient, cfg: Config) -> dict:
     raise TimeoutError("No matching slot appeared inside the polling window.")
 
 
-async def poll_book_token_direct(client: httpx.AsyncClient, cfg: Config) -> DetailsResult:
+async def poll_book_token_direct(
+    client: httpx.AsyncClient, cfg: Config
+) -> DetailsResult:
     """
     --config-id path: SKIP /find and hammer /details with the known config token until
     inventory goes live and it mints a book_token. Same window/cadence/backoff as
@@ -143,8 +149,10 @@ async def poll_book_token_direct(client: httpx.AsyncClient, cfg: Config) -> Deta
     deadline = drop + timedelta(seconds=cfg.poll_end_lag_s)
 
     await sleep_until(poll_start, cfg.clock_offset_s)
-    print(f"[poll] window open — DIRECT /details (no /find). "
-          f"drop={drop.isoformat()} deadline={deadline.time()}")
+    print(
+        f"[poll] window open — DIRECT /details (no /find). "
+        f"drop={drop.isoformat()} deadline={deadline.time()}"
+    )
 
     found: asyncio.Future[DetailsResult] = asyncio.get_event_loop().create_future()
     sem = asyncio.Semaphore(cfg.max_inflight_finds)
@@ -161,8 +169,11 @@ async def poll_book_token_direct(client: httpx.AsyncClient, cfg: Config) -> Deta
                 # so it returns None and we just retry next tick instead of bailing.
                 # debug_sink captures the raw response so an empty window isn't blind.
                 details = await get_book_token(
-                    client, cfg, cfg.config_token,
-                    dump_on_missing=False, debug_sink=last_debug,
+                    client,
+                    cfg,
+                    cfg.config_token,
+                    dump_on_missing=False,
+                    debug_sink=last_debug,
                 )
             except RateLimited:
                 backoff_until = asyncio.get_event_loop().time() + 0.75
@@ -173,7 +184,9 @@ async def poll_book_token_direct(client: httpx.AsyncClient, cfg: Config) -> Deta
                 return
             except (httpx.TimeoutException, httpx.TransportError):
                 return
-            except Exception as e:  # noqa: BLE001 — record, don't let it vanish into the task
+            except (
+                Exception
+            ) as e:  # noqa: BLE001 — record, don't let it vanish into the task
                 last_debug.update(error=repr(e))
                 return
             if details and not found.done():
@@ -184,7 +197,9 @@ async def poll_book_token_direct(client: httpx.AsyncClient, cfg: Config) -> Deta
     while not found.done() and server_now(drop.tzinfo, cfg.clock_offset_s) < deadline:
         if loop.time() >= backoff_until:
             tasks.append(asyncio.create_task(one_attempt()))
-        gap = cfg.poll_interval_s + random.uniform(-cfg.poll_jitter_s, cfg.poll_jitter_s)
+        gap = cfg.poll_interval_s + random.uniform(
+            -cfg.poll_jitter_s, cfg.poll_jitter_s
+        )
         await asyncio.sleep(max(0.05, gap))
 
     for t in tasks:
@@ -226,8 +241,11 @@ async def poll_book(client: httpx.AsyncClient, cfg: Config, book_token: str) -> 
     while True:
         try:
             result = await book(
-                client, cfg, book_token,
-                dump_on_missing=False, debug_sink=last_debug,
+                client,
+                cfg,
+                book_token,
+                dump_on_missing=False,
+                debug_sink=last_debug,
             )
         except RateLimited:
             result = None
@@ -245,8 +263,10 @@ async def poll_book(client: httpx.AsyncClient, cfg: Config, book_token: str) -> 
                 json.dump(last_debug, f, indent=2, default=str)
         except OSError:
             pass
-        print(f"[book] last /book response: HTTP {last_debug.get('status')} — "
-              f"{str(last_debug.get('body'))[:500]}")
+        print(
+            f"[book] last /book response: HTTP {last_debug.get('status')} — "
+            f"{str(last_debug.get('body'))[:500]}"
+        )
         print(f"[book] full response written to {dump}")
     raise TimeoutError(
         "No successful /book inside the polling window — repeatedly got 404 (slot never "
@@ -261,7 +281,9 @@ async def probe_details(client: httpx.AsyncClient, cfg: Config) -> None:
     currently-bookable slot to confirm the token pieces + auth headers before a drop.
     """
     print(f"[probe] config token: {cfg.config_token}")
-    print(f"[probe] body: commit={cfg.commit} day={cfg.day} party_size={cfg.party_size}")
+    print(
+        f"[probe] body: commit={cfg.commit} day={cfg.day} party_size={cfg.party_size}"
+    )
     sink: dict = {}
     try:
         details = await get_book_token(
@@ -277,8 +299,10 @@ async def probe_details(client: httpx.AsyncClient, cfg: Config) -> None:
     if details:
         print("[probe] SUCCESS ✓ — /details minted a book_token with this exact token.")
         print(f"        book_token      : {details.book_token[:60]}…")
-        print(f"        payment_required: {details.payment_required}"
-              + (f" (total ${details.total_due})" if details.payment_required else ""))
+        print(
+            f"        payment_required: {details.payment_required}"
+            + (f" (total ${details.total_due})" if details.payment_required else "")
+        )
         return
 
     status = sink.get("status")
@@ -287,11 +311,15 @@ async def probe_details(client: httpx.AsyncClient, cfg: Config) -> None:
     print(f"[probe] NO book_token — HTTP {status}")
     print(f"        response: {str(snippet)[:1000]}")
     if status and status != 200:
-        print("        → 4xx/5xx with a correct body usually means an AUTH HEADER issue "
-              "(api_key / JWT / a header the browser sends that we don't).")
+        print(
+            "        → 4xx/5xx with a correct body usually means an AUTH HEADER issue "
+            "(api_key / JWT / a header the browser sends that we don't)."
+        )
     else:
-        print("        → 200 but no token means gating (commit semantics, GDA, or the slot "
-              "isn't actually bookable right now).")
+        print(
+            "        → 200 but no token means gating (commit semantics, GDA, or the slot "
+            "isn't actually bookable right now)."
+        )
 
 
 async def run(cfg: Config) -> None:
@@ -309,10 +337,13 @@ async def run(cfg: Config) -> None:
     # HTTP/1.1 rather than crash (slightly worse during the drop, still works).
     try:
         import h2  # noqa: F401
+
         use_http2 = True
     except ImportError:
         use_http2 = False
-        print("[setup] h2 not installed — using HTTP/1.1 (pip install 'httpx[http2]' for HTTP/2).")
+        print(
+            "[setup] h2 not installed — using HTTP/1.1 (pip install 'httpx[http2]' for HTTP/2)."
+        )
 
     async with httpx.AsyncClient(
         headers=cfg.headers,
@@ -321,14 +352,17 @@ async def run(cfg: Config) -> None:
         limits=limits,
         event_hooks=(
             {"request": [log_request], "response": [log_response]}
-            if cfg.log_requests else {}
+            if cfg.log_requests
+            else {}
         ),
     ) as client:
         # --- probe: one immediate /details, report, exit (no drop wait, no booking) ---
         if cfg.probe:
             if not cfg.config_token:
-                raise SystemExit("--probe needs a constructed token (set config_id + "
-                                 "mid_field + time + seating in the spec/flags).")
+                raise SystemExit(
+                    "--probe needs a constructed token (set config_id + "
+                    "mid_field + time + seating in the spec/flags)."
+                )
             await probe_details(client, cfg)
             return
 
@@ -340,11 +374,15 @@ async def run(cfg: Config) -> None:
             if cfg.clock_sync_recalibrate_lead_s > 0 and not cfg.now:
                 recal_at = drop - timedelta(seconds=cfg.clock_sync_recalibrate_lead_s)
                 await sleep_until(recal_at, cfg.clock_offset_s)
-                print(f"[clock] re-calibrating ({cfg.clock_sync_recalibrate_lead_s:.0f}s before drop)...")
+                print(
+                    f"[clock] re-calibrating ({cfg.clock_sync_recalibrate_lead_s:.0f}s before drop)..."
+                )
                 cfg.clock_offset_s = await calibrate_clock(client, cfg)
 
         # --- pre-warm a few seconds before the drop ---
-        await sleep_until(drop - timedelta(seconds=cfg.prewarm_lead_s), cfg.clock_offset_s)
+        await sleep_until(
+            drop - timedelta(seconds=cfg.prewarm_lead_s), cfg.clock_offset_s
+        )
         await prewarm(client, cfg)
 
         if cfg.config_token:
@@ -354,9 +392,13 @@ async def run(cfg: Config) -> None:
             print(f"[direct] constructed config token: {config_token}")
             print(f"[direct] POST {URL_DETAILS}")
             print(f"[direct] headers: {json.dumps(cfg.headers, indent=2)}")
-            print(f"[direct] body: {json.dumps({'commit': cfg.commit, 'config_id': config_token, 'day': cfg.day, 'party_size': cfg.party_size}, indent=2)}")
+            print(
+                f"[direct] body: {json.dumps({'commit': cfg.commit, 'config_id': config_token, 'day': cfg.day, 'party_size': cfg.party_size}, indent=2)}"
+            )
             details = await poll_book_token_direct(client, cfg)
-            print(f"[details] book_token minted for slot @ {start} (config_id supplied).")
+            print(
+                f"[details] book_token minted for slot @ {start} (config_id supplied)."
+            )
         else:
             # --- poll → first matching slot, then one details handshake ---
             slot = await poll_for_slot(client, cfg)
@@ -380,19 +422,28 @@ async def run(cfg: Config) -> None:
                     "Set RESY_PAYMENT_METHOD_ID / --payment-method-id."
                 )
             cfg.payment_method_id = pm
-            print(f"[details] deposit required: total ${details.total_due} — "
-                  f"charging payment method {pm}")
+            print(
+                f"[details] deposit required: total ${details.total_due} — "
+                f"charging payment method {pm}"
+            )
             for line in details.policy:
                 print(f"          policy: {line}")
 
         if cfg.dry_run:
-            print("\nDRY RUN — pipeline reached /book and stopped (no reservation made).")
+            print(
+                "\nDRY RUN — pipeline reached /book and stopped (no reservation made)."
+            )
             print(f"slot time      : {start}")
             print(f"config_id      : {config_token}")
             print(f"book_token     : {book_token[:60]}…")
-            print(f"payment_required: {details.payment_required}"
-                  + (f" (${details.total_due}, pm={cfg.payment_method_id})"
-                     if details.payment_required else ""))
+            print(
+                f"payment_required: {details.payment_required}"
+                + (
+                    f" (${details.total_due}, pm={cfg.payment_method_id})"
+                    if details.payment_required
+                    else ""
+                )
+            )
             return
 
         # --- finalize ---
@@ -407,4 +458,5 @@ if __name__ == "__main__":
     # Imported here (not at module level) so cli.py's `from resy_booker import ...`
     # sees a fully-defined module instead of a circular import mid-initialization.
     from cli import main
+
     main()
