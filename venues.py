@@ -2,6 +2,7 @@
 
 Both endpoints need only the API key (no user token). CONFIRMED live 2026-12-26.
 """
+
 from __future__ import annotations
 
 import re
@@ -15,8 +16,8 @@ import httpx
 from auth import base_headers
 from client import BASE
 
-URL_VENUE = f"{BASE}/3/venue"                  # GET ?url_slug=<venue>&location=<city slug or code>
-URL_SEARCH = f"{BASE}/3/venuesearch/search"    # POST JSON {query, geo, types, per_page}
+URL_VENUE = f"{BASE}/3/venue"  # GET ?url_slug=<venue>&location=<city slug or code>
+URL_SEARCH = f"{BASE}/3/venuesearch/search"  # POST JSON {query, geo, types, per_page}
 
 NYC = (40.7128, -74.0060)
 
@@ -40,11 +41,11 @@ class Venue:
     tz: str
     min_party: int
     max_party: int
-    allow_multiple: bool        # config.allow_multiple_resys: can you hold >1 resy here
+    allow_multiple: bool  # config.allow_multiple_resys: can you hold >1 resy here
     global_dining_access: bool  # some inventory may be held for Amex GDA cardholders
-    policy_text: str            # the sentence the release suggestion came from, if any
+    policy_text: str  # the sentence the release suggestion came from, if any
     release_days: int | None
-    release_time: str | None    # "HH:MM", venue-local
+    release_time: str | None  # "HH:MM", venue-local
 
     @property
     def url(self) -> str:
@@ -65,7 +66,7 @@ class SearchHit:
 class ResyUrl:
     city_slug: str
     venue_slug: str
-    date: str | None    # only kept when it's a future date: Resy autofills today's
+    date: str | None  # only kept when it's a future date: Resy autofills today's
     seats: int | None
 
 
@@ -106,9 +107,14 @@ def normalize_tz(raw: str | None) -> str:
     return tz
 
 
-_DAYS = re.compile(r"(\d+)\s*(day|week)s?\s+(?:in\s+advance|ahead|out|prior|before)", re.I)
-_TIME = re.compile(r"\b(?:at|from|starting)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b"
-                   r"|\b(midnight|noon)\b", re.I)
+_DAYS = re.compile(
+    r"(\d+)\s*(day|week)s?\s+(?:in\s+advance|ahead|out|prior|before)", re.I
+)
+_TIME = re.compile(
+    r"\b(?:at|from|starting)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b"
+    r"|\b(midnight|noon)\b",
+    re.I,
+)
 
 
 def parse_release_policy(text: str) -> tuple[int | None, str | None, str]:
@@ -132,11 +138,15 @@ def parse_release_policy(text: str) -> tuple[int | None, str | None, str]:
 
 def _parse_venue(d: dict) -> Venue:
     # need_to_know is where venues usually put booking rules; check it first.
-    content = sorted(d.get("content") or [], key=lambda c: c.get("name") != "need_to_know")
+    content = sorted(
+        d.get("content") or [], key=lambda c: c.get("name") != "need_to_know"
+    )
     days = hhmm = None
     sentence = ""
     for c in content:
-        days, hhmm, sentence = parse_release_policy(re.sub(r"\s+", " ", c.get("body") or ""))
+        days, hhmm, sentence = parse_release_policy(
+            re.sub(r"\s+", " ", c.get("body") or "")
+        )
         if days:
             break
     loc = d.get("location") or {}
@@ -157,9 +167,14 @@ def _parse_venue(d: dict) -> Venue:
     )
 
 
-async def get_venue(client: httpx.AsyncClient, api_key: str, city_slug: str, venue_slug: str) -> Venue | None:
-    resp = await client.get(URL_VENUE, headers=base_headers(api_key),
-                            params={"url_slug": venue_slug, "location": city_slug})
+async def get_venue(
+    client: httpx.AsyncClient, api_key: str, city_slug: str, venue_slug: str
+) -> Venue | None:
+    resp = await client.get(
+        URL_VENUE,
+        headers=base_headers(api_key),
+        params={"url_slug": venue_slug, "location": city_slug},
+    )
     if resp.status_code == 404:
         return None
     resp.raise_for_status()
@@ -167,11 +182,18 @@ async def get_venue(client: httpx.AsyncClient, api_key: str, city_slug: str, ven
 
 
 async def search_venues(
-    client: httpx.AsyncClient, api_key: str, query: str,
-    near: tuple[float, float] = NYC, limit: int = 5,
+    client: httpx.AsyncClient,
+    api_key: str,
+    query: str,
+    near: tuple[float, float] = NYC,
+    limit: int = 5,
 ) -> list[SearchHit]:
-    body = {"query": query, "geo": {"latitude": near[0], "longitude": near[1]},
-            "types": ["venue"], "per_page": limit}
+    body = {
+        "query": query,
+        "geo": {"latitude": near[0], "longitude": near[1]},
+        "types": ["venue"],
+        "per_page": limit,
+    }
     resp = await client.post(URL_SEARCH, headers=base_headers(api_key), json=body)
     resp.raise_for_status()
     hits = ((resp.json().get("search") or {}).get("hits")) or []
@@ -184,47 +206,74 @@ async def search_venues(
             neighborhood=h.get("neighborhood") or "",
             cuisine=", ".join(h.get("cuisine") or []),
         )
-        for h in hits if (h.get("id") or {}).get("resy")
+        for h in hits
+        if (h.get("id") or {}).get("resy")
     ]
 
 
-URL_CALENDAR = f"{BASE}/4/venue/calendar"      # GET ?venue_id&num_seats&start_date&end_date
+URL_CALENDAR = f"{BASE}/4/venue/calendar"  # GET ?venue_id&num_seats&start_date&end_date
 URL_FIND = f"{BASE}/4/find"
 
 
 @dataclass
 class Calendar:
-    last_day: date | None          # furthest date currently bookable (the release horizon)
-    status: dict[str, str]         # "YYYY-MM-DD" -> "available" | "sold-out" | "closed" ...
+    last_day: date | None  # furthest date currently bookable (the release horizon)
+    status: dict[str, str]  # "YYYY-MM-DD" -> "available" | "sold-out" | "closed" ...
 
     def available_days(self) -> list[str]:
         return [d for d, s in self.status.items() if s == "available"]
 
 
 async def get_calendar(
-    client: httpx.AsyncClient, api_key: str, venue_id: int, party: int, start: date, end: date,
+    client: httpx.AsyncClient,
+    api_key: str,
+    venue_id: int,
+    party: int,
+    start: date,
+    end: date,
 ) -> Calendar:
-    resp = await client.get(URL_CALENDAR, headers=base_headers(api_key), params={
-        "venue_id": venue_id, "num_seats": party,
-        "start_date": start.isoformat(), "end_date": end.isoformat(),
-    })
+    resp = await client.get(
+        URL_CALENDAR,
+        headers=base_headers(api_key),
+        params={
+            "venue_id": venue_id,
+            "num_seats": party,
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+        },
+    )
     resp.raise_for_status()
     d = resp.json()
     last = d.get("last_calendar_day")
     return Calendar(
         last_day=date.fromisoformat(last) if last else None,
-        status={s["date"]: (s.get("inventory") or {}).get("reservation") or ""
-                for s in d.get("scheduled") or [] if s.get("date")},
+        status={
+            s["date"]: (s.get("inventory") or {}).get("reservation") or ""
+            for s in d.get("scheduled") or []
+            if s.get("date")
+        },
     )
 
 
 async def find_open_slots(
-    client: httpx.AsyncClient, api_key: str, venue_id: int, day: str, party: int,
+    client: httpx.AsyncClient,
+    api_key: str,
+    venue_id: int,
+    day: str,
+    party: int,
 ) -> list[dict]:
     """Raw /find slots for one day. Works with the API key alone."""
-    resp = await client.post(URL_FIND, headers=base_headers(api_key), json={
-        "lat": 0, "long": 0, "day": day, "party_size": party, "venue_id": venue_id,
-    })
+    resp = await client.post(
+        URL_FIND,
+        headers=base_headers(api_key),
+        json={
+            "lat": 0,
+            "long": 0,
+            "day": day,
+            "party_size": party,
+            "venue_id": venue_id,
+        },
+    )
     resp.raise_for_status()
     venues = (resp.json().get("results") or {}).get("venues") or []
     return [s for v in venues for s in v.get("slots") or []]
