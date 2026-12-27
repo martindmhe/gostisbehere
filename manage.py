@@ -7,6 +7,7 @@
     python3 manage.py login --write-env # ...and save the fresh token into .env
     python3 manage.py venue <resy url>  # venue id, timezone, release policy + TOML snippet
     python3 manage.py venue <name>      # search by name (NYC by default; --near LAT,LONG)
+    python3 manage.py plan add [url|name]  # build plans/<venue>-<day>.toml interactively
 """
 from __future__ import annotations
 
@@ -14,16 +15,20 @@ import argparse
 import asyncio
 import os
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 from dotenv import load_dotenv
 
 from auth import ENV_PATH, Account, fetch_account, jwt_expiry, login, write_env
 from errors import LoginFailed, RateLimited, TokenExpired
-from venues import NYC, Venue, get_venue, parse_resy_url, search_venues
+from planner import drop_moment, nearest_slot, pick_sample_day, render_plan, seating_options
+from venues import (NYC, ResyUrl, Venue, find_open_slots, get_calendar, get_venue,
+                    parse_resy_url, search_venues)
 
 load_dotenv(ENV_PATH)
+PLANS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plans")
 
 
 def _env(name: str) -> str | None:
@@ -103,7 +108,7 @@ async def cmd_login(args: argparse.Namespace) -> int:
     return 0
 
 
-def _print_venue(v: Venue, party: int | None, day: str | None) -> None:
+def _print_venue_info(v: Venue) -> None:
     print(f"  venue     : {v.name} ({v.neighborhood}) — id {v.id}")
     print(f"  url       : {v.url}")
     print(f"  timezone  : {v.tz}")
@@ -117,6 +122,9 @@ def _print_venue(v: Venue, party: int | None, day: str | None) -> None:
     if v.global_dining_access:
         print("  note      : some slots may be held for Amex Global Dining Access")
 
+
+def _print_venue(v: Venue, party: int | None, day: str | None) -> None:
+    _print_venue_info(v)
     if party and not (v.min_party <= party <= v.max_party):
         print(f"  WARNING   : seats={party} from the URL is outside {v.min_party}–{v.max_party}")
     print("\n# --- plan snippet (fill in day + times) ---")
@@ -137,55 +145,206 @@ def _print_venue(v: Venue, party: int | None, day: str | None) -> None:
         print('# release_time        = "HH:MM"   # not stated on Resy')
 
 
+async def _resolve_venue(
+    client: httpx.AsyncClient, api_key: str, query: str,
+    near: str | None = None, pick: int | None = None, prompt: bool = True,
+) -> tuple[Venue | None, ResyUrl | None]:
+    """Resy URL or name -> Venue. For a name with several matches, asks which one
+    (or lists them and returns None when prompt=False)."""
+    url = parse_resy_url(query)
+    if url:
+        venue = await get_venue(client, api_key, url.city_slug, url.venue_slug)
+        if not venue:
+            print(f"No venue at {url.city_slug}/{url.venue_slug}")
+        return venue, url
+    if "resy.com" in query:
+        print("That resy.com link isn't a venue page (expected /cities/<city>/venues/<name>)")
+        return None, None
+
+    where = NYC
+    if near:
+        lat, lon = (float(x) for x in near.split(","))
+        where = (lat, lon)
+    hits = await search_venues(client, api_key, query, near=where)
+    if not hits:
+        print(f"No venues found for {query!r}")
+        return None, None
+    choice = pick or (1 if len(hits) == 1 else None)
+    if choice is None:
+        for i, h in enumerate(hits, 1):
+            print(f"  {i}. {h.name} — {h.neighborhood}, {h.cuisine} (id {h.id})")
+        if not prompt:
+            return None, None
+        raw = input(f"pick 1-{len(hits)} (enter to cancel): ").strip()
+        if not raw.isdigit():
+            return None, None
+        choice = int(raw)
+    if not 1 <= choice <= len(hits):
+        print(f"pick must be 1-{len(hits)}")
+        return None, None
+    hit = hits[choice - 1]
+    venue = await get_venue(client, api_key, hit.city_slug, hit.url_slug)
+    if not venue:
+        print(f"Couldn't load {hit.name}")
+    return venue, None
+
+
 async def cmd_venue(args: argparse.Namespace) -> int:
     api_key = _env("RESY_API_KEY")
     if not api_key:
         print("Missing RESY_API_KEY")
         return 1
-    query = " ".join(args.query)
     async with httpx.AsyncClient(timeout=10) as client:
-        url = parse_resy_url(query)
-        if url:
-            venue = await get_venue(client, api_key, url.city_slug, url.venue_slug)
-            if not venue:
-                print(f"No venue at {url.city_slug}/{url.venue_slug}")
-                return 1
-            _print_venue(venue, url.seats, url.date)
-            return 0
-        if "resy.com" in query:
-            print("That resy.com link isn't a venue page (expected /cities/<city>/venues/<name>)")
-            return 1
+        venue, url = await _resolve_venue(client, api_key, " ".join(args.query),
+                                          args.near, args.pick, prompt=sys.stdin.isatty())
+    if not venue:
+        return 1 if args.pick or url else 0
+    _print_venue(venue, url.seats if url else None, url.date if url else None)
+    return 0
 
-        near = NYC
-        if args.near:
-            lat, lon = (float(x) for x in args.near.split(","))
-            near = (lat, lon)
-        hits = await search_venues(client, api_key, query, near=near)
-        if not hits:
-            print(f"No venues found for {query!r}")
-            return 1
-        if args.pick:
-            choice = args.pick
-        elif len(hits) == 1:
-            choice = 1
-        else:
-            for i, h in enumerate(hits, 1):
-                print(f"  {i}. {h.name} — {h.neighborhood}, {h.cuisine} (id {h.id})")
-            if not sys.stdin.isatty():
-                return 0
-            raw = input(f"pick 1-{len(hits)} (enter to cancel): ").strip()
-            if not raw.isdigit():
-                return 0
-            choice = int(raw)
-        if not 1 <= choice <= len(hits):
-            print(f"pick must be 1-{len(hits)}")
-            return 1
-        hit = hits[choice - 1]
-        venue = await get_venue(client, api_key, hit.city_slug, hit.url_slug)
+
+# ── plan add ─────────────────────────────────────────────────────────────────
+
+def _ask(prompt: str, default: object = None, parse=str, check=None):
+    """Prompt until `parse` accepts the answer and `check` (returns an error or None) passes."""
+    suffix = f" [{default}]" if default not in (None, "") else ""
+    while True:
+        raw = input(f"{prompt}{suffix}: ").strip()
+        if not raw and default not in (None, ""):
+            raw = str(default)
+        if not raw:
+            print("  required")
+            continue
+        try:
+            value = parse(raw)
+        except ValueError as e:
+            print(f"  {e}")
+            continue
+        err = check(value) if check else None
+        if err:
+            print(f"  {err}")
+            continue
+        return value
+
+
+def _yes(prompt: str, default: bool) -> bool:
+    raw = input(f"{prompt} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+    return default if not raw else raw.startswith("y")
+
+
+def _parse_hhmm(raw: str) -> str:
+    h, sep, m = raw.partition(":")
+    if not (sep and h.isdigit() and m.isdigit() and int(h) < 24 and int(m) < 60):
+        raise ValueError("use 24h HH:MM, e.g. 19:30")
+    return f"{int(h):02d}:{int(m):02d}"
+
+
+def _parse_times(raw: str) -> list[str]:
+    times = [_parse_hhmm(t.strip()) for t in raw.split(",") if t.strip()]
+    if not times:
+        raise ValueError("give at least one time")
+    return times
+
+
+async def cmd_plan_add(args: argparse.Namespace) -> int:
+    api_key = _env("RESY_API_KEY")
+    if not api_key:
+        print("Missing RESY_API_KEY")
+        return 1
+    async with httpx.AsyncClient(timeout=10) as client:
+        # 1. venue
+        query = " ".join(args.query) if args.query else _ask("Resy URL or restaurant name")
+        venue, url = await _resolve_venue(client, api_key, query, args.near, args.pick)
         if not venue:
-            print(f"Couldn't load {hit.name}")
             return 1
-        _print_venue(venue, None, None)
+        _print_venue_info(venue)
+        today = datetime.now(ZoneInfo(venue.tz)).date()
+
+        # 2. day + party
+        print()
+        day = _ask("Day to dine (YYYY-MM-DD)", url.date if url else None, date.fromisoformat,
+                   lambda d: None if d > today else f"must be after today ({today})")
+        party = _ask("Party size", (url.seats if url else None) or 2, int,
+                     lambda n: None if venue.min_party <= n <= venue.max_party
+                     else f"{venue.name} takes {venue.min_party}–{venue.max_party}")
+
+        # 3. what's bookable now, and an open day to learn seating from
+        cal = await get_calendar(client, api_key, venue.id, party, today, today + timedelta(days=120))
+        horizon = (cal.last_day - today).days if cal.last_day else None
+        if cal.last_day:
+            print(f"  bookable now through {cal.last_day} ({horizon} days out)")
+        target_status = cal.status.get(day.isoformat())
+        if target_status == "available":
+            print(f"  NOTE: {day} has open slots right now — you could just book it on resy.com.")
+        elif target_status:
+            print(f"  NOTE: {day} is already released ({target_status}).")
+
+        sample = pick_sample_day(cal.available_days(), day)
+        options = []
+        if sample:
+            options = seating_options(await find_open_slots(client, api_key, venue.id, sample, party))
+            same = "same weekday" if date.fromisoformat(sample).weekday() == day.weekday() else "different weekday"
+            print(f"  sampled seating from {sample} ({same})")
+    # network done; the rest is questions
+
+    # 4. seating
+    option = None
+    print()
+    if not options:
+        print("  No open days to sample seating from — the plan will take any seating.")
+    else:
+        print("Seating seen:")
+        print("  0. any seating")
+        for i, o in enumerate(options, 1):
+            print(f"  {i}. {o.describe()}")
+        print("  (the sample shows only slots still open, so a seating can be missing)")
+        n = _ask("Pick seating", 0, int,
+                 lambda n: None if 0 <= n <= len(options) else f"pick 0-{len(options)}")
+        option = options[n - 1] if n else None
+
+    # 5. times
+    times = _ask("Preferred times, best first (HH:MM, comma-separated)", None, _parse_times)
+    tolerance = _ask("Tolerance in minutes (+/- around each time)", 30, int,
+                     lambda n: None if 0 <= n <= 180 else "0-180")
+    if option:
+        for t in times:
+            if not nearest_slot(option, t, tolerance):
+                print(f"  note: no open {option.seating} slot within ±{tolerance}m of {t} on "
+                      f"{sample} (may just be booked up)")
+
+    # 6. drop rule
+    print()
+    if venue.release_days:
+        print(f"  from the venue's policy: {venue.release_days} days before at {venue.release_time or '?'}")
+    elif horizon is not None:
+        print(f"  from the calendar: bookable {horizon} days out (or {horizon + 1}, if today's "
+              "drop hasn't happened yet)")
+    days_before = _ask("Released how many days before the dining day", venue.release_days or horizon,
+                       int, lambda n: None if 0 <= n <= 365 else "0-365")
+    release_time = _ask(f"Release time, 24h {venue.tz}", venue.release_time, _parse_hhmm)
+    drop = drop_moment(day, days_before, release_time, venue.tz)
+    left = drop - datetime.now(ZoneInfo(venue.tz))
+    if left.total_seconds() <= 0:
+        print(f"  WARNING: that drop ({drop:%a %Y-%m-%d %H:%M %Z}) has already passed.")
+        if not _yes("Write the plan anyway?", False):
+            return 1
+    else:
+        print(f"  drop: {drop:%a %Y-%m-%d %H:%M %Z} (in {left.days}d {left.seconds // 3600}h)")
+
+    # 7. write
+    requires_payment = bool(option.paid) if option else any(o.paid for o in options)
+    text = render_plan(venue, day, party, times, tolerance, option, sample,
+                       days_before, release_time, requires_payment)
+    os.makedirs(PLANS_DIR, exist_ok=True)
+    path = os.path.join(PLANS_DIR, f"{venue.url_slug}-{day.isoformat()}.toml")
+    print("\n" + text)
+    if os.path.exists(path) and not _yes(f"{os.path.relpath(path)} exists. Overwrite?", False):
+        return 1
+    with open(path, "w") as f:
+        f.write(text)
+    print(f"wrote {os.path.relpath(path)}")
+    print(f"run: python3 resy_booker.py {os.path.relpath(path)}   (waits for the drop; "
+          "add --dry-run to stop before /book)")
     return 0
 
 
@@ -200,9 +359,20 @@ def main() -> None:
     v.add_argument("query", nargs="+", help="A resy.com venue URL, or a restaurant name")
     v.add_argument("--near", metavar="LAT,LONG", help="Search near here instead of NYC")
     v.add_argument("--pick", type=int, metavar="N", help="Take the Nth search result")
+    plan = sub.add_parser("plan", help="Reservation plans")
+    plan_sub = plan.add_subparsers(dest="plan_cmd", required=True)
+    add = plan_sub.add_parser("add", help="Build a plan file interactively")
+    add.add_argument("query", nargs="*", help="Resy URL or restaurant name (else prompted)")
+    add.add_argument("--near", metavar="LAT,LONG", help="Search near here instead of NYC")
+    add.add_argument("--pick", type=int, metavar="N", help="Take the Nth search result")
     args = p.parse_args()
-    handler = {"status": cmd_status, "login": cmd_login, "venue": cmd_venue}[args.cmd]
-    raise SystemExit(asyncio.run(handler(args)))
+    handler = {"status": cmd_status, "login": cmd_login, "venue": cmd_venue,
+               "plan": cmd_plan_add}[args.cmd]
+    try:
+        raise SystemExit(asyncio.run(handler(args)))
+    except (EOFError, KeyboardInterrupt):
+        print("\ncancelled")
+        raise SystemExit(130)
 
 
 if __name__ == "__main__":

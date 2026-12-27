@@ -29,38 +29,56 @@ def parse_slot_start(slot: dict) -> datetime | None:
         return None
 
 
-def _slot_matches(slot_start: datetime, cfg: Config) -> int | None:
-    """Return priority index (lower = better) if slot is within tolerance, else None."""
+def _slot_matches(slot_start: datetime, cfg: Config) -> tuple[int, float] | None:
+    """(priority index, seconds from that preferred time) — lower is better on both —
+    for the first preferred time the slot is within tolerance of, else None."""
     tol = timedelta(minutes=cfg.time_tolerance_min)
     for priority, pref in enumerate(cfg.preferred_times):
         h, m = map(int, pref.split(":"))
         target = slot_start.replace(hour=h, minute=m, second=0, microsecond=0)
-        if abs(slot_start - target) <= tol:
-            return priority
+        gap = abs(slot_start - target)
+        if gap <= tol:
+            return priority, gap.total_seconds()
     return None
+
+
+def slot_seating_labels(slot: dict) -> set[str]:
+    """A slot's seating names, lowercased. Resy has two and they can differ: the
+    site's label (config.type, e.g. "Dinner") and the token's last segment (the
+    seating area, e.g. "Indoor Dining"). A plan's `seating` may name either."""
+    cfg = slot.get("config") or {}
+    labels = {str(cfg.get("type") or "")}
+    token = cfg.get("token") or ""
+    if token.startswith("rgs://"):
+        labels.add(token.rsplit("/", 1)[-1])
+    return {label.strip().lower() for label in labels if label}
 
 
 def pick_best_slot(find_json: dict, cfg: Config) -> dict | None:
     """
-    Walk find() results, return the highest-priority matching slot dict.
-    Confirmed path: results.venues[].slots[]
+    Walk find() results, return the highest-priority matching slot dict, limited to
+    cfg.seating when set. Confirmed path: results.venues[].slots[]
     """
     try:
         venues = find_json["results"]["venues"]
     except (KeyError, TypeError):
         return None
 
-    best: tuple[int, dict] | None = None
+    want_seating = cfg.seating.strip().lower()
+    best: tuple[tuple[int, float], dict] | None = None
     for venue in venues:
         for slot in venue.get("slots", []):
+            if want_seating and want_seating not in slot_seating_labels(slot):
+                continue
             start = parse_slot_start(slot)
             if start is None:
                 continue
-            pri = _slot_matches(start, cfg)
-            if pri is None:
+            rank = _slot_matches(start, cfg)
+            if rank is None:
                 continue
-            if best is None or pri < best[0]:
-                best = (pri, slot)
+            # Same preferred time: the closest slot wins (not the earliest in tolerance).
+            if best is None or rank < best[0]:
+                best = (rank, slot)
     return best[1] if best else None
 
 

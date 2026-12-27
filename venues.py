@@ -186,3 +186,45 @@ async def search_venues(
         )
         for h in hits if (h.get("id") or {}).get("resy")
     ]
+
+
+URL_CALENDAR = f"{BASE}/4/venue/calendar"      # GET ?venue_id&num_seats&start_date&end_date
+URL_FIND = f"{BASE}/4/find"
+
+
+@dataclass
+class Calendar:
+    last_day: date | None          # furthest date currently bookable (the release horizon)
+    status: dict[str, str]         # "YYYY-MM-DD" -> "available" | "sold-out" | "closed" ...
+
+    def available_days(self) -> list[str]:
+        return [d for d, s in self.status.items() if s == "available"]
+
+
+async def get_calendar(
+    client: httpx.AsyncClient, api_key: str, venue_id: int, party: int, start: date, end: date,
+) -> Calendar:
+    resp = await client.get(URL_CALENDAR, headers=base_headers(api_key), params={
+        "venue_id": venue_id, "num_seats": party,
+        "start_date": start.isoformat(), "end_date": end.isoformat(),
+    })
+    resp.raise_for_status()
+    d = resp.json()
+    last = d.get("last_calendar_day")
+    return Calendar(
+        last_day=date.fromisoformat(last) if last else None,
+        status={s["date"]: (s.get("inventory") or {}).get("reservation") or ""
+                for s in d.get("scheduled") or [] if s.get("date")},
+    )
+
+
+async def find_open_slots(
+    client: httpx.AsyncClient, api_key: str, venue_id: int, day: str, party: int,
+) -> list[dict]:
+    """Raw /find slots for one day. Works with the API key alone."""
+    resp = await client.post(URL_FIND, headers=base_headers(api_key), json={
+        "lat": 0, "long": 0, "day": day, "party_size": party, "venue_id": venue_id,
+    })
+    resp.raise_for_status()
+    venues = (resp.json().get("results") or {}).get("venues") or []
+    return [s for v in venues for s in v.get("slots") or []]
