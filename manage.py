@@ -5,12 +5,15 @@
     python3 manage.py status --offline  # skip the network call
     python3 manage.py login             # log in with RESY_EMAIL/RESY_PASSWORD, show result
     python3 manage.py login --write-env # ...and save the fresh token into .env
+    python3 manage.py venue <resy url>  # venue id, timezone, release policy + TOML snippet
+    python3 manage.py venue <name>      # search by name (NYC by default; --near LAT,LONG)
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import os
+import sys
 from datetime import UTC, datetime
 
 import httpx
@@ -18,6 +21,7 @@ from dotenv import load_dotenv
 
 from auth import ENV_PATH, Account, fetch_account, jwt_expiry, login, write_env
 from errors import LoginFailed, RateLimited, TokenExpired
+from venues import NYC, Venue, get_venue, parse_resy_url, search_venues
 
 load_dotenv(ENV_PATH)
 
@@ -99,6 +103,92 @@ async def cmd_login(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_venue(v: Venue, party: int | None, day: str | None) -> None:
+    print(f"  venue     : {v.name} ({v.neighborhood}) — id {v.id}")
+    print(f"  url       : {v.url}")
+    print(f"  timezone  : {v.tz}")
+    print(f"  party size: {v.min_party}–{v.max_party}")
+    if v.policy_text:
+        print(f"  policy    : {v.policy_text}")
+    else:
+        print("  policy    : no release policy stated on Resy — check the venue's site")
+    if not v.allow_multiple:
+        print("  note      : one reservation per person at this venue")
+    if v.global_dining_access:
+        print("  note      : some slots may be held for Amex Global Dining Access")
+
+    if party and not (v.min_party <= party <= v.max_party):
+        print(f"  WARNING   : seats={party} from the URL is outside {v.min_party}–{v.max_party}")
+    print("\n# --- plan snippet (fill in day + times) ---")
+    print(f"# {v.name} — {v.url}")
+    print(f"venue_id   = {v.id}")
+    print(f"party_size = {party or 2}")
+    print(f'day        = "{day}"' if day else '# day      = "YYYY-MM-DD"')
+    print('# times    = ["19:00", "19:30"]   # preferred, in order')
+    print("\n[drop]")
+    print(f'tz                  = "{v.tz}"')
+    if v.release_days:
+        print(f"release_days_before = {v.release_days}")
+    else:
+        print("# release_days_before = ?   # not stated on Resy")
+    if v.release_time:
+        print(f'release_time        = "{v.release_time}"')
+    else:
+        print('# release_time        = "HH:MM"   # not stated on Resy')
+
+
+async def cmd_venue(args: argparse.Namespace) -> int:
+    api_key = _env("RESY_API_KEY")
+    if not api_key:
+        print("Missing RESY_API_KEY")
+        return 1
+    query = " ".join(args.query)
+    async with httpx.AsyncClient(timeout=10) as client:
+        url = parse_resy_url(query)
+        if url:
+            venue = await get_venue(client, api_key, url.city_slug, url.venue_slug)
+            if not venue:
+                print(f"No venue at {url.city_slug}/{url.venue_slug}")
+                return 1
+            _print_venue(venue, url.seats, url.date)
+            return 0
+        if "resy.com" in query:
+            print("That resy.com link isn't a venue page (expected /cities/<city>/venues/<name>)")
+            return 1
+
+        near = NYC
+        if args.near:
+            lat, lon = (float(x) for x in args.near.split(","))
+            near = (lat, lon)
+        hits = await search_venues(client, api_key, query, near=near)
+        if not hits:
+            print(f"No venues found for {query!r}")
+            return 1
+        if args.pick:
+            choice = args.pick
+        elif len(hits) == 1:
+            choice = 1
+        else:
+            for i, h in enumerate(hits, 1):
+                print(f"  {i}. {h.name} — {h.neighborhood}, {h.cuisine} (id {h.id})")
+            if not sys.stdin.isatty():
+                return 0
+            raw = input(f"pick 1-{len(hits)} (enter to cancel): ").strip()
+            if not raw.isdigit():
+                return 0
+            choice = int(raw)
+        if not 1 <= choice <= len(hits):
+            print(f"pick must be 1-{len(hits)}")
+            return 1
+        hit = hits[choice - 1]
+        venue = await get_venue(client, api_key, hit.city_slug, hit.url_slug)
+        if not venue:
+            print(f"Couldn't load {hit.name}")
+            return 1
+        _print_venue(venue, None, None)
+    return 0
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Resy booker setup helpers.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -106,8 +196,12 @@ def main() -> None:
     s.add_argument("--offline", action="store_true", help="Skip the live account check")
     lg = sub.add_parser("login", help="Log in with RESY_EMAIL / RESY_PASSWORD")
     lg.add_argument("--write-env", action="store_true", help="Save the fresh token to .env")
+    v = sub.add_parser("venue", help="Look up a venue by Resy URL or name")
+    v.add_argument("query", nargs="+", help="A resy.com venue URL, or a restaurant name")
+    v.add_argument("--near", metavar="LAT,LONG", help="Search near here instead of NYC")
+    v.add_argument("--pick", type=int, metavar="N", help="Take the Nth search result")
     args = p.parse_args()
-    handler = {"status": cmd_status, "login": cmd_login}[args.cmd]
+    handler = {"status": cmd_status, "login": cmd_login, "venue": cmd_venue}[args.cmd]
     raise SystemExit(asyncio.run(handler(args)))
 
 
