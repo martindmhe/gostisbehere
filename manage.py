@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
+import tomllib
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -135,6 +137,17 @@ async def cmd_login(args: argparse.Namespace) -> int:
             updates["RESY_PAYMENT_METHOD_ID"] = str(acct.default_payment_method_id)
         write_env(updates)
         print(f"  wrote     : {', '.join(updates)} -> {ENV_PATH}")
+    if args.push_aws:
+        import boto3
+
+        import store
+        try:
+            boto3.client("ssm", region_name=store.REGION).put_parameter(
+                Name="/resy/auth_token", Value=acct.token, Type="SecureString", Overwrite=True)
+        except _aws_errors() as e:
+            print(f"AWS error: {e}")
+            return 1
+        print("  pushed    : /resy/auth_token (the scheduled runs use it until it expires)")
     return 0
 
 
@@ -449,10 +462,141 @@ async def cmd_plan_add(args: argparse.Namespace) -> int:
     with open(path, "w") as f:
         f.write(text)
     print(f"wrote {os.path.relpath(path)}")
+    if args.publish:
+        return _publish_text(_plan_id_from_path(path), text, args.force)
     print(
-        f"run: python3 resy_booker.py {os.path.relpath(path)}   (waits for the drop; "
-        "add --dry-run to stop before /book)"
+        f"publish: python3 manage.py plan publish {os.path.relpath(path)}   "
+        f"(or run it yourself: python3 resy_booker.py {os.path.relpath(path)})"
     )
+    return 0
+
+
+# ── plans in AWS (store.py; boto3 imported lazily so other commands don't need it) ──
+
+def _plan_id_from_path(path: str) -> str:
+    from store import plan_id_for
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return plan_id_for(stem, "").rstrip("-")
+
+
+def _venue_name_from(text: str, spec: dict) -> str:
+    first = text.splitlines()[0] if text else ""
+    if first.startswith("# ") and " — " in first:
+        return first[2:].split(" — ")[0].strip()
+    return f"venue {spec.get('venue_id')}"
+
+
+def _aws_errors():
+    from botocore.exceptions import BotoCoreError, ClientError
+    return (BotoCoreError, ClientError)
+
+
+def _publish_text(plan_id: str, text: str, force: bool) -> int:
+    import store
+    from cli import config_from_spec, plan_drop
+
+    try:
+        spec = tomllib.loads(text)
+        config_from_spec(spec)  # same validation the booker runs (e.g. direct-mode pieces)
+    except (tomllib.TOMLDecodeError, SystemExit) as e:
+        print(f"plan is invalid: {e}")
+        return 1
+    drop = plan_drop(spec)
+    try:
+        fire = store.publish(plan_id, text, _venue_name_from(text, spec), drop, force=force)
+    except ValueError as e:
+        print(e)
+        return 1
+    except _aws_errors() as e:
+        print(f"AWS error: {e}  (deployed yet? ./aws/deploy.sh)")
+        return 1
+    print(f"published {plan_id}")
+    print(f"  drop : {drop:%a %Y-%m-%d %H:%M %Z}")
+    print(f"  runs : {fire:%a %Y-%m-%d %H:%M %Z} (Lambda starts, waits for the drop)")
+    return 0
+
+
+async def cmd_plan_publish(args: argparse.Namespace) -> int:
+    with open(args.file) as f:
+        text = f.read()
+    return _publish_text(_plan_id_from_path(args.file), text, args.force)
+
+
+async def cmd_plan_list(args: argparse.Namespace) -> int:
+    import store
+    try:
+        plans = store.list_plans()
+    except _aws_errors() as e:
+        print(f"AWS error: {e}")
+        return 1
+    if not plans:
+        print("no plans published")
+    for p in plans:
+        result = json.loads(p.get("result") or "{}")
+        detail = (f"reservation {result['reservation_id']} @ {result.get('slot')}"
+                  if result.get("reservation_id") else (result.get("error") or "")[:70])
+        print(f"  {p['plan_id']:<30} {p.get('venue_name', ''):<16} "
+              f"drop {store.local_drop(p):%a %Y-%m-%d %H:%M %Z}  {p.get('status', ''):<9} {detail}")
+    return 0
+
+
+async def cmd_plan_cancel(args: argparse.Namespace) -> int:
+    import store
+    plan = store.get_plan(args.plan_id)
+    if not plan:
+        print(f"no plan {args.plan_id}")
+        return 1
+    store.cancel(args.plan_id)
+    now = store.get_plan(args.plan_id) or {}
+    print(f"{args.plan_id}: schedule deleted, status {now.get('status')}")
+    return 0
+
+
+async def cmd_plan_test(args: argparse.Namespace) -> int:
+    """Invoke the deployed Lambda right now as a dry run (find -> details, no /book)."""
+    import base64
+
+    import boto3
+    from botocore.config import Config as BotoConfig
+
+    import store
+    if not store.get_plan(args.plan_id):
+        print(f"no plan {args.plan_id} — publish it first")
+        return 1
+    lam = boto3.client("lambda", region_name=store.REGION,
+                       config=BotoConfig(read_timeout=900, retries={"max_attempts": 0}))
+    event = {"action": "book", "plan_id": args.plan_id, "test": True}
+    if args.day:
+        event["day"] = args.day
+    print(f"invoking {store.FUNCTION} (dry run{' on ' + args.day if args.day else ''})…")
+    resp = lam.invoke(FunctionName=store.FUNCTION, InvocationType="RequestResponse",
+                      LogType="Tail", Payload=json.dumps(event).encode())
+    log_tail = base64.b64decode(resp.get("LogResult", "")).decode(errors="replace")
+    out = json.loads(resp["Payload"].read() or b"{}")
+    print("--- log tail ---\n" + log_tail.rstrip())
+    print("--- result ---\n" + json.dumps(out, indent=2, default=str))
+    if resp.get("FunctionError"):
+        return 1
+    return 0 if out.get("ok") else 1
+
+
+async def cmd_plan_logs(args: argparse.Namespace) -> int:
+    import boto3
+
+    import store
+    plan = store.get_plan(args.plan_id)
+    if not plan:
+        print(f"no plan {args.plan_id}")
+        return 1
+    stream = json.loads(plan.get("result") or "{}").get("log_stream")
+    if not stream:
+        print(f"{args.plan_id} hasn't run yet (status {plan.get('status')})")
+        return 1
+    logs = boto3.client("logs", region_name=store.REGION)
+    events = logs.get_log_events(logGroupName=f"/aws/lambda/{store.FUNCTION}",
+                                 logStreamName=stream, startFromHead=True)["events"]
+    for e in events:
+        print(e["message"].rstrip())
     return 0
 
 
@@ -465,6 +609,8 @@ def main() -> None:
     lg.add_argument(
         "--write-env", action="store_true", help="Save the fresh token to .env"
     )
+    lg.add_argument("--push-aws", action="store_true",
+                    help="Store the fresh token in SSM for the scheduled Lambda runs")
     v = sub.add_parser("venue", help="Look up a venue by Resy URL or name")
     v.add_argument(
         "query", nargs="+", help="A resy.com venue URL, or a restaurant name"
@@ -481,13 +627,26 @@ def main() -> None:
         "--near", metavar="LAT,LONG", help="Search near here instead of NYC"
     )
     add.add_argument("--pick", type=int, metavar="N", help="Take the Nth search result")
+    add.add_argument("--publish", action="store_true", help="Publish to AWS when done")
+    add.add_argument("--force", action="store_true", help="With --publish: replace an active plan")
+    pub = plan_sub.add_parser("publish", help="Publish a plan file to AWS (schedules it)")
+    pub.add_argument("file")
+    pub.add_argument("--force", action="store_true", help="Replace an active/booked plan")
+    plan_sub.add_parser("list", help="Published plans and their results")
+    for name, help_text in (("cancel", "Delete a plan's schedule"),
+                            ("logs", "Show the Lambda log of a plan's run")):
+        c = plan_sub.add_parser(name, help=help_text)
+        c.add_argument("plan_id")
+    t = plan_sub.add_parser("test", help="Dry-run a published plan on AWS right now")
+    t.add_argument("plan_id")
+    t.add_argument("--day", help="Use this (open) day instead of the plan's, YYYY-MM-DD")
     args = p.parse_args()
-    handler = {
-        "status": cmd_status,
-        "login": cmd_login,
-        "venue": cmd_venue,
-        "plan": cmd_plan_add,
-    }[args.cmd]
+    if args.cmd == "plan":
+        handler = {"add": cmd_plan_add, "publish": cmd_plan_publish, "list": cmd_plan_list,
+                   "cancel": cmd_plan_cancel, "test": cmd_plan_test,
+                   "logs": cmd_plan_logs}[args.plan_cmd]
+    else:
+        handler = {"status": cmd_status, "login": cmd_login, "venue": cmd_venue}[args.cmd]
     try:
         raise SystemExit(asyncio.run(handler(args)))
     except (EOFError, KeyboardInterrupt):

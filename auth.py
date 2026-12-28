@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -16,6 +17,8 @@ URL_LOGIN = (
     f"{BASE}/3/auth/password"  # POST, form-encoded: email, password -> {token, ...}
 )
 URL_USER = f"{BASE}/2/user"  # GET, authed -> profile + payment_methods
+
+LOGIN_ATTEMPTS = 3
 
 ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 
@@ -135,11 +138,18 @@ def _parse_account(payload: dict, token: str | None) -> Account:
 async def login(
     client: httpx.AsyncClient, api_key: str, email: str, password: str
 ) -> Account:
-    resp = await client.post(
-        URL_LOGIN,
-        headers=base_headers(api_key),
-        data={"email": email, "password": password},
-    )
+    # Resy's login has returned a one-off 500 (seen 2026-12-27 from Lambda; the next call
+    # worked), so retry server errors briefly. A wrong password is a 419: never retried.
+    for attempt in range(LOGIN_ATTEMPTS):
+        resp = await client.post(
+            URL_LOGIN,
+            headers=base_headers(api_key),
+            data={"email": email, "password": password},
+        )
+        if resp.status_code < 500 or attempt == LOGIN_ATTEMPTS - 1:
+            break
+        print(f"[auth] login HTTP {resp.status_code}, retrying ({attempt + 1}/{LOGIN_ATTEMPTS - 1})")
+        await asyncio.sleep(2 * (attempt + 1))
     if resp.status_code == 429 or "text/html" in resp.headers.get("content-type", ""):
         raise_for_resy(resp)  # rate limit / Cloudflare -> RateLimited
     if not (200 <= resp.status_code < 300):

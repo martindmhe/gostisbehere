@@ -322,7 +322,9 @@ async def probe_details(client: httpx.AsyncClient, cfg: Config) -> None:
         )
 
 
-async def run(cfg: Config) -> None:
+async def run(cfg: Config) -> dict | None:
+    """Returns {"outcome": "booked"|"dry_run", "slot": ..., ...}; None for --probe.
+    Raises (TimeoutError, TokenExpired, RateLimited, ...) when nothing was booked."""
     cfg.headers = cfg.build_headers()
     limits = httpx.Limits(max_keepalive_connections=8, max_connections=16)
     if cfg.log_requests:
@@ -443,7 +445,12 @@ async def run(cfg: Config) -> None:
                     else ""
                 )
             )
-            return
+            return {
+                "outcome": "dry_run",
+                "slot": str(start),
+                "payment_required": details.payment_required,
+                "total_due": details.total_due,
+            }
 
         # --- finalize ---
         result = await poll_book(client, cfg, book_token)
@@ -451,6 +458,13 @@ async def run(cfg: Config) -> None:
         print(f"slot time     : {start}")
         print(f"reservation_id: {result.get('reservation_id')}")
         print(f"resy_token    : {result.get('resy_token')}")
+        return {
+            "outcome": "booked",
+            "slot": str(start),
+            "reservation_id": result.get("reservation_id"),
+            "payment_required": details.payment_required,
+            "total_due": details.total_due,
+        }
 
 
 if __name__ == "__main__":

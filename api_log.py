@@ -7,7 +7,10 @@ from datetime import datetime
 
 import httpx
 
-LOGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+# RESY_LOGS_DIR overrides (Lambda: only /tmp is writable).
+LOGS_DIR = os.environ.get("RESY_LOGS_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "logs"
+)
 os.makedirs(LOGS_DIR, exist_ok=True)
 
 API_LOG_PATH = os.path.join(LOGS_DIR, "api_log.jsonl")

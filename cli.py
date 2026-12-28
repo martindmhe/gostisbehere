@@ -69,12 +69,29 @@ def _apply_spec(cfg: Config, spec: dict) -> None:
         cfg.drop_hour, cfg.drop_minute, cfg.drop_second = h, m, 0
 
 
-def _build_config(args: argparse.Namespace) -> Config:
-    # build config from provided arguments
+def plan_drop(spec: dict) -> datetime:
+    """The drop moment a spec resolves to (tz-aware), using the booker's own parsing."""
+    cfg = Config()
+    _apply_spec(cfg, spec)
+    return drop_datetime(cfg)
+
+
+def config_from_spec(
+    spec: dict,
+    *,
+    requires_payment: bool = False,
+    dry_run: bool = False,
+    probe: bool = False,
+    now: bool = False,
+    log_requests: bool = False,
+    clock_sync: bool = True,
+    clock_recalibrate_lead: float | None = None,
+) -> Config:
+    """Spec dict + env secrets + run-mode options -> Config. Shared by the CLI and Lambda."""
     cfg = Config()
 
     # --- layer 1: TOML reservation spec (the sole source of truth for these fields) ---
-    _apply_spec(cfg, _load_spec(args.spec))
+    _apply_spec(cfg, spec)
 
     # --- layer 2: secrets + remaining overrides from env ---
     cfg.api_key = os.environ.get("RESY_API_KEY", cfg.api_key)
@@ -83,16 +100,16 @@ def _build_config(args: argparse.Namespace) -> Config:
     if env_pm:
         cfg.payment_method_id = int(env_pm)
 
-    if args.requires_payment:  # store_true: a flag can only turn it on, not off the spec
+    if requires_payment:  # a flag can only turn it on, not off the spec
         cfg.requires_payment = True
 
-    cfg.dry_run = args.dry_run
-    cfg.probe = args.probe
-    cfg.now = args.now
-    cfg.log_requests = args.log_requests
-    cfg.clock_sync = args.clock_sync
-    if args.clock_recalibrate_lead is not None:
-        cfg.clock_sync_recalibrate_lead_s = args.clock_recalibrate_lead
+    cfg.dry_run = dry_run
+    cfg.probe = probe
+    cfg.now = now
+    cfg.log_requests = log_requests
+    cfg.clock_sync = clock_sync
+    if clock_recalibrate_lead is not None:
+        cfg.clock_sync_recalibrate_lead_s = clock_recalibrate_lead
 
     # --- layer 3: construct the direct-mode token from the resolved pieces ---
     # config_id present => direct mode. We build the rgs:// token here so the dining
@@ -109,6 +126,19 @@ def _build_config(args: argparse.Namespace) -> Config:
         cfg.config_token = build_config_token(cfg)
 
     return cfg
+
+
+def _build_config(args: argparse.Namespace) -> Config:
+    return config_from_spec(
+        _load_spec(args.spec),
+        requires_payment=args.requires_payment,
+        dry_run=args.dry_run,
+        probe=args.probe,
+        now=args.now,
+        log_requests=args.log_requests,
+        clock_sync=args.clock_sync,
+        clock_recalibrate_lead=args.clock_recalibrate_lead,
+    )
 
 
 def _parse_args() -> argparse.Namespace:
@@ -190,8 +220,9 @@ def _ensure_auth(cfg: Config) -> None:
         print("[auth] using the account's default payment method")
 
 
-def main() -> None:
-    cfg = _build_config(_parse_args())
+def prepare(cfg: Config) -> None:
+    """Startup checks shared by the CLI and Lambda: auth (cached token or fresh login),
+    card ownership, and the deposit fail-fast. Raises SystemExit with the reason."""
     _ensure_auth(cfg)
     if cfg.requires_payment and not cfg.payment_method_id:
         # Fail fast before the clock matters — never discover a missing card mid-drop.
@@ -205,6 +236,11 @@ def main() -> None:
           f"{mode} drop={cfg.drop_date} "
           f"{cfg.drop_hour:02d}:{cfg.drop_minute:02d} {cfg.drop_tz}"
           f"{'  (DRY RUN)' if cfg.dry_run else ''}")
+
+
+def main() -> None:
+    cfg = _build_config(_parse_args())
+    prepare(cfg)
     try:
         asyncio.run(run(cfg))
     except TokenExpired as e:
